@@ -16,10 +16,6 @@ The letter is the content of each page. The two buffers have 8 pages between the
 **Before:** every page has its own physical frame, so 8 frames are in use.
 
 ```mermaid
----
-config:
-  layout: dagre
----
 flowchart LR
     subgraph abuf["Buffer 1"]
         a0["page 0: A"]:::cA
@@ -60,10 +56,6 @@ flowchart LR
 **After `dedup_pages`:** equal pages share one read-only frame, so 4 frames are in use and 4 are freed. The call returns 4, the number of mappings it redirected.
 
 ```mermaid
----
-config:
-  layout: dagre
----
 flowchart LR
     subgraph abuf["Buffer 1"]
         a0["page 0: A"]:::cA
