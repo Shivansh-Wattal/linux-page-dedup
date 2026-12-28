@@ -1,0 +1,909 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shivansh Wattal <baka@debian>
+Date: Tue, 31 Mar 2026 16:07:27 +0530
+Subject: [PATCH 2/2] Assignment done! Testcases passed
+
+
+---
+ include/linux/mm_types.h |   8 +
+ include/linux/sched.h    |   6 -
+ kernel/fork.c            |   1 +
+ kernel/sys.c             | 524 +++++++++++++++++++++++------------------------
+ mm/memory.c              | 191 +++++++++++------
+ 5 files changed, 397 insertions(+), 333 deletions(-)
+
+diff --git a/include/linux/mm_types.h b/include/linux/mm_types.h
+--- a/include/linux/mm_types.h
++++ b/include/linux/mm_types.h
+@@ -1323,6 +1323,14 @@
+ #ifdef CONFIG_MM_ID
+ 		mm_id_t mm_id;
+ #endif /* CONFIG_MM_ID */
++		/*
++		 * Buffers registered with map_phase(). Written with the
++		 * mmap_lock held for write.
++		 */
++		unsigned long buff1_start;
++		unsigned long buff2_start;
++		unsigned long buff_size;
++		int assign_active;
+ 	} __randomize_layout;
+ 
+ 	/*
+diff --git a/include/linux/sched.h b/include/linux/sched.h
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -1635,12 +1635,6 @@
+ 	struct unwind_task_info		unwind_info;
+ #endif
+ 
+-	/* Phase 1 Tracking */
+-	unsigned long buff1_start;
+-	unsigned long buff2_start;
+-	unsigned long buff_size;
+-	int assign_active;
+-
+ 	/* CPU-specific state of this task: */
+ 	struct thread_struct		thread;
+ 
+diff --git a/kernel/fork.c b/kernel/fork.c
+--- a/kernel/fork.c
++++ b/kernel/fork.c
+@@ -1096,6 +1096,7 @@
+ #endif
+ 	mm_init_uprobes_state(mm);
+ 	hugetlb_count_init(mm);
++	mm->assign_active = 0;
+ 
+ 	mm_flags_clear_all(mm);
+ 	if (current->mm) {
+diff --git a/kernel/sys.c b/kernel/sys.c
+--- a/kernel/sys.c
++++ b/kernel/sys.c
+@@ -67,7 +67,7 @@
+ #include <linux/cred.h>
+ 
+ #include <linux/pagewalk.h>
+-#include <linux/slab.h>
++#include <linux/mmu_notifier.h>
+ #include <linux/highmem.h>
+ #include <linux/pgtable.h>
+ #include <linux/rmap.h>
+@@ -953,339 +953,337 @@
+ 
+ 
+ /*
+- * This function returns a struct page* given a virtual address. This function increases the refcount of the physical page it returns, if any.   
+-*/
+-static struct page* get_page_from_vaddr(struct mm_struct *mm, unsigned long addr) 
++ * Find the VMA backing a whole buffer. Only private anonymous memory that sits
++ * in a single VMA is supported.
++ */
++static struct vm_area_struct *find_buffer_vma(struct mm_struct *mm,
++					      unsigned long start,
++					      unsigned long size)
+ {
+-	struct folio_walk fw;
+-	struct folio *folio;
+-	struct vm_area_struct *vma;
+-	struct page *page = NULL;
++	struct vm_area_struct *vma = vma_lookup(mm, start);
+ 
+-	vma = vma_lookup(mm, addr);
+-	if (!vma) {
++	if (!vma || size > vma->vm_end - start)
+ 		return NULL;
+-	}
++	if (!vma_is_anonymous(vma) || (vma->vm_flags & VM_SHARED))
++		return NULL;
++	return vma;
++}
+ 
+-	folio = folio_walk_start(&fw, vma, addr, 0);
++/* Buffers must be page aligned, non-empty and must not overlap. */
++static bool buffer_args_valid(unsigned long addr1, unsigned long addr2,
++			      unsigned long size, int flags)
++{
++	unsigned long distance = addr1 < addr2 ? addr2 - addr1 : addr1 - addr2;
+ 
+-	if (folio) {
+-		page = fw.page;
+-		get_page(page);
+-		// Releases the page table lock 
+-		folio_walk_end(&fw, vma);
+-	}
++	/* No flags are defined yet: reject them so they can be added later. */
++	if (flags)
++		return false;
++	if (!size || !PAGE_ALIGNED(addr1 | addr2 | size))
++		return false;
++	return distance >= size;
++}
+ 
+-	return page;
++/* Only small, private, non-KSM anonymous pages can be deduplicated. */
++static bool dedup_candidate(struct folio_walk *fw, struct folio *folio)
++{
++	return fw->level == FW_LEVEL_PTE && folio_test_anon(folio) &&
++	       !folio_test_large(folio) && !folio_test_ksm(folio);
+ }
+ 
+ /*
+- * Returns the pmd pointer for a virtual address (if it exists). Otherwie, returns NULL.
+-*/
+-static pmd_t *get_pmd_from_vaddr(struct mm_struct *mm, unsigned long addr)
++ * True if the PTE is read-only and the page is marked as shared, i.e. the next
++ * write is guaranteed to go through the kernel's copy-on-write path.
++ */
++static bool dedup_protected(pte_t pte, struct page *page)
+ {
+-	pgd_t *pgd; p4d_t *p4d;
+-	pud_t *pud; pmd_t *pmd;
+-
+-	pgd = pgd_offset(mm, addr);
+-	if (pgd_none(*pgd) || pgd_bad(*pgd))
+-		return NULL;
+-	p4d = p4d_offset(pgd, addr);
+-	if (p4d_none(*p4d) || p4d_bad(*p4d))
+-		return NULL;
+-	pud = pud_offset(p4d, addr);
+-	if (pud_none(*pud) || pud_bad(*pud))
+-		return NULL;
+-	pmd = pmd_offset(pud, addr);
+-	if (pmd_none(*pmd) || pmd_bad(*pmd))
+-		return NULL;
+-
+-	return pmd;
++	return !pte_write(pte) && !pte_uffd_wp(pte) && !PageAnonExclusive(page);
+ }
+ 
+ /*
+- * A local implementation of the double_pt_lock function. Prevents deadlock by always locking the lock with lower address first
+-*/
+-static inline void local_double_pt_lock(spinlock_t *ptl1, spinlock_t *ptl2) 
++ * Write-protect the page mapped at @addr so that its content can no longer
++ * change under us. Pages that may be pinned for DMA are left alone: a device
++ * could still write to them. They are skipped later by dedup_protected().
++ */
++static void dedup_protect_page(struct vm_area_struct *vma, unsigned long addr)
+ {
+-	if (ptl1 != ptl2) {
+-		if (ptl1 < ptl2) {
+-			spin_lock(ptl1);
+-			spin_lock_nested(ptl2, SINGLE_DEPTH_NESTING);
+-		}
+-		else {
+-			spin_lock(ptl2);
+-            spin_lock_nested(ptl1, SINGLE_DEPTH_NESTING);
+-		}
+-	}	
+-	else {
+-		spin_lock(ptl1);
+-	}
++	struct folio_walk fw;
++	struct folio *folio;
++	bool pinned;
++	pte_t pte;
++
++	folio = folio_walk_start(&fw, vma, addr, 0);
++	if (!folio)
++		return;
++	if (!dedup_candidate(&fw, folio) || dedup_protected(fw.pte, fw.page))
++		goto out;
++
++	/* Clear and flush first, so that GUP-fast cannot pin the page now. */
++	pte = ptep_clear_flush(vma, addr, fw.ptep);
++	if (PageAnonExclusive(fw.page))
++		pinned = folio_try_share_anon_rmap_pte(folio, fw.page);
++	else
++		pinned = folio_maybe_dma_pinned(folio);
++	if (!pinned)
++		pte = pte_wrprotect(pte);
++	set_pte_at(vma->vm_mm, addr, fw.ptep, pte);
++out:
++	folio_walk_end(&fw, vma);
+ }
+ 
+-static inline void local_double_pt_unlock(spinlock_t *ptl1, spinlock_t *ptl2)
++static void dedup_protect_buffer(struct vm_area_struct *vma,
++				 unsigned long start, unsigned long size)
+ {
+-    if (ptl1 != ptl2) {
+-        spin_unlock(ptl2);
+-    }
+-    spin_unlock(ptl1);
++	struct mmu_notifier_range range;
++	unsigned long addr;
++
++	mmu_notifier_range_init(&range, MMU_NOTIFY_CLEAR, 0, vma->vm_mm, start,
++				start + size);
++	mmu_notifier_invalidate_range_start(&range);
++	for (addr = start; addr < start + size; addr += PAGE_SIZE) {
++		dedup_protect_page(vma, addr);
++		cond_resched();
++	}
++	mmu_notifier_invalidate_range_end(&range);
+ }
+ 
+ /*
+- * This function is called when both the logical pages map to the same physical page. This removes the exclusive and write permissions and makes the page table
+- * entry read-only, enabling the kernel to utilize the CoW functionality on a page fault. 
+-*/
+-static int protect_existing_alias(struct mm_struct *mm, unsigned long vaddr_1, unsigned long vaddr_2, struct page *page) 
++ * Return the write-protected page mapped at @addr with a reference held, or
++ * NULL if there is nothing to deduplicate there (this includes the zero page).
++ */
++static struct page *dedup_get_page(struct vm_area_struct *vma,
++				   unsigned long addr)
+ {
+-    struct vm_area_struct *vma_1, *vma_2;
+-    pmd_t *pmd_1, *pmd_2;
+-    pte_t *ptep_1, *ptep_2;
+-    spinlock_t *ptl_1, *ptl_2;
+-    pte_t ptent_1, ptent_2;
++	struct page *page = NULL;
++	struct folio_walk fw;
++	struct folio *folio;
+ 
+-    vma_1 = vma_lookup(mm, vaddr_1);
+-    vma_2 = vma_lookup(mm, vaddr_2);
+-    if (!vma_1 || !vma_2) return -1;
++	folio = folio_walk_start(&fw, vma, addr, 0);
++	if (!folio)
++		return NULL;
++	if (dedup_candidate(&fw, folio) && dedup_protected(fw.pte, fw.page)) {
++		page = fw.page;
++		get_page(page);
++	}
++	folio_walk_end(&fw, vma);
++
++	return page;
++}
+ 
+-    pmd_1 = get_pmd_from_vaddr(mm, vaddr_1);
+-    pmd_2 = get_pmd_from_vaddr(mm, vaddr_2);
+-    if (!pmd_1 || !pmd_2) return -1;
++static bool dedup_same_content(struct page *page_1, struct page *page_2)
++{
++	void *kaddr_1 = kmap_local_page(page_1);
++	void *kaddr_2 = kmap_local_page(page_2);
++	bool same = !memcmp(kaddr_1, kaddr_2, PAGE_SIZE);
+ 
+-	// Gets the page table locks. These lock the page table pointed to by pmd_1 and pmd_2. 
+-    ptl_1 = pte_lockptr(mm, pmd_1);
+-    ptl_2 = pte_lockptr(mm, pmd_2);
++	kunmap_local(kaddr_2);
++	kunmap_local(kaddr_1);
+ 
+-    local_double_pt_lock(ptl_1, ptl_2);
+-	
+-	// These are pointers to to the page table entries of the corresponding virtual address. Can be done because the tables are safely locked now. 
+-    ptep_1 = pte_offset_map(pmd_1, vaddr_1);
+-    ptep_2 = pte_offset_map(pmd_2, vaddr_2);
+-    
+-    if (!ptep_1 || !ptep_2) {
+-        if (ptep_1) pte_unmap(ptep_1);
+-        if (ptep_2) pte_unmap(ptep_2);
+-        local_double_pt_unlock(ptl_1, ptl_2);
+-        return -1;
+-    }
++	return same;
++}
+ 
+-    // Setting up CoW on vaddr_1 and vaddr_2
+-    ptent_1 = ptep_get_and_clear(mm, vaddr_1, ptep_1);
+-    flush_tlb_page(vma_1, vaddr_1);
+-	// Clear this to indicate to kernel that this page is not exclusive. Triggers CoW on write faults now. 
+-    if (PageAnonExclusive(page)) ClearPageAnonExclusive(page);
+-    ptent_1 = pte_wrprotect(ptent_1);
+-    set_pte_at(mm, vaddr_1, ptep_1, ptent_1);
++/* Is @page still mapped, write-protected, at @addr? */
++static bool dedup_still_mapped(struct vm_area_struct *vma, unsigned long addr,
++			       struct page *page)
++{
++	struct folio_walk fw;
++	bool ret;
+ 
+-    ptent_2 = ptep_get_and_clear(mm, vaddr_2, ptep_2);
+-    flush_tlb_page(vma_2, vaddr_2);
+-    if (PageAnonExclusive(page)) ClearPageAnonExclusive(page);
+-    ptent_2 = pte_wrprotect(ptent_2);
+-    set_pte_at(mm, vaddr_2, ptep_2, ptent_2);
++	if (!folio_walk_start(&fw, vma, addr, 0))
++		return false;
++	ret = fw.level == FW_LEVEL_PTE && fw.page == page &&
++	      dedup_protected(fw.pte, page);
++	folio_walk_end(&fw, vma);
+ 
+-    pte_unmap(ptep_2);
+-    pte_unmap(ptep_1);
+-    local_double_pt_unlock(ptl_1, ptl_2);
+-    
+-    return 0;
++	return ret;
+ }
+ 
+ /*
+- * This function is called when  the virtual addresses map to two different physical pages having the same content. This function removes one of the mapping, 
+- * and sets both the page table entries as read-only and non-exclusive. This helps in trigerring the CoW mechanism of the kernel. 
+-*/
+-static int replace_and_cow(struct mm_struct *mm, unsigned long vaddr_1, unsigned long vaddr_2, struct page *page_1, struct page *page_2) 
++ * Map @page_1 at @addr_2 in place of @page_2, which has the same content.
++ * Holding both folio locks keeps reclaim and migration away from the pages.
++ * Returns true if the page was replaced.
++ */
++static bool dedup_replace_page(struct vm_area_struct *vma_1,
++			       unsigned long addr_1, struct page *page_1,
++			       struct vm_area_struct *vma_2,
++			       unsigned long addr_2, struct page *page_2)
+ {
+-	struct vm_area_struct *vma_1, *vma_2;
+-	pmd_t *pmd_1, *pmd_2;
+-	pte_t *ptep_1, *ptep_2;
+-	spinlock_t *ptl_1, *ptl_2;
+-    pte_t ptent_1, ptent_2;
+-
+-	struct folio *folio_1, *folio_2;
+-	folio_1 = page_folio(page_1);
+-	folio_2 = page_folio(page_2);
+-
+-	vma_1 = vma_lookup(mm, vaddr_1);
+-    vma_2 = vma_lookup(mm, vaddr_2);
+-    if (!vma_1 || !vma_2) {
+-		return -1;
+-	}
++	struct folio *folio_1 = page_folio(page_1);
++	struct folio *folio_2 = page_folio(page_2);
++	struct mm_struct *mm = vma_2->vm_mm;
++	struct mmu_notifier_range range;
++	struct folio_walk fw;
++	bool replaced = false;
++	pte_t pte;
+ 
+-	pmd_1 = get_pmd_from_vaddr(mm, vaddr_1);
+-    pmd_2 = get_pmd_from_vaddr(mm, vaddr_2);
+-    if (!pmd_1 || !pmd_2) {
+-		return -1;
+-	}
++	/* Trylock only: skipping a busy page is fine, a deadlock is not. */
++	if (!folio_trylock(folio_1))
++		return false;
++	if (!folio_trylock(folio_2))
++		goto out_unlock_1;
+ 
+-	ptl_1 = pte_lockptr(mm, pmd_1);
+-    ptl_2 = pte_lockptr(mm, pmd_2);
++	if (!dedup_still_mapped(vma_1, addr_1, page_1))
++		goto out_unlock_2;
+ 
+-	local_double_pt_lock(ptl_1, ptl_2);
++	mmu_notifier_range_init(&range, MMU_NOTIFY_CLEAR, 0, mm, addr_2,
++				addr_2 + PAGE_SIZE);
++	mmu_notifier_invalidate_range_start(&range);
+ 
+-	ptep_1 = pte_offset_map(pmd_1, vaddr_1);
+-    ptep_2 = pte_offset_map(pmd_2, vaddr_2);
+-    
+-    if (!ptep_1 || !ptep_2) {
+-        if (ptep_1) pte_unmap(ptep_1);
+-        if (ptep_2) pte_unmap(ptep_2);
+-        goto unlock_and_return;
+-    }
++	if (!folio_walk_start(&fw, vma_2, addr_2, 0))
++		goto out_notify;
++	if (fw.level != FW_LEVEL_PTE || fw.page != page_2 ||
++	    !dedup_protected(fw.pte, page_2))
++		goto out_walk;
+ 
+-	// This check verifies that the entry of the logical page has not changed b/w the time of comparison and current value. 
+-	if (!pte_present(*ptep_1) || !pte_present(*ptep_2) || pte_pfn(*ptep_1) != page_to_pfn(page_1) || pte_pfn(*ptep_2) != page_to_pfn(page_2)) {
+-        goto unmap_and_return; 
+-    }
++	folio_get(folio_1);
++	folio_add_anon_rmap_pte(folio_1, page_1, vma_2, addr_2, RMAP_NONE);
+ 
+-	// Remove the exclusive and write protection of vaddr_1, make it read-only. Preparing for CoW.
+-	ptent_1 = ptep_get_and_clear(mm, vaddr_1, ptep_1);
+-    flush_tlb_page(vma_1, vaddr_1);
+-	if (PageAnonExclusive(page_1)) {
+-        ClearPageAnonExclusive(page_1);
+-    }
+-    ptent_1 = pte_wrprotect(ptent_1);
+-    set_pte_at(mm, vaddr_1, ptep_1, ptent_1);
+-	ptep_get_and_clear(mm, vaddr_2, ptep_2);
+-	flush_tlb_page(vma_2, vaddr_2);
++	pte = pte_wrprotect(mk_pte(page_1, vma_2->vm_page_prot));
++	pte = pte_mkyoung(pte_mkdirty(pte));
++	ptep_clear_flush(vma_2, addr_2, fw.ptep);
++	set_pte_at(mm, addr_2, fw.ptep, pte);
+ 
+-	// Remove the mapping of vaddr_2 to page_2
++	/*
++	 * One anonymous page replaces another, so MM_ANONPAGES must not change:
++	 * it counts mappings, and @addr_2 is still mapped.
++	 */
+ 	folio_remove_rmap_pte(folio_2, page_2, vma_2);
+-	// Releases the reference of page_2 held by vaddr_2. 
+-	put_page(page_2);
+-	dec_mm_counter(mm, MM_ANONPAGES);
+-	// Increase the reference of page_1 (as it  now will be pointed to by vaddr_2)
+-	get_page(page_1);
+-	folio_add_anon_rmap_pte(folio_1, page_1, vma_2, vaddr_2, RMAP_NONE);
+-
+-	ptent_2 = mk_pte(page_1, vma_2->vm_page_prot);
+-	ptent_2 = pte_wrprotect(ptent_2);
+-	ptent_2 = pte_mkdirty(ptent_2);
+-	ptent_2 = pte_mkyoung(ptent_2);
+-
+-	set_pte_at(mm, vaddr_2, ptep_2, ptent_2);
++	folio_put(folio_2);
++	replaced = true;
+ 
+-	unmap_and_return:
+-    	pte_unmap(ptep_2);
+-    	pte_unmap(ptep_1);
+-    
+-	unlock_and_return:
+-    	local_double_pt_unlock(ptl_1, ptl_2);
+-	
+-	return 0;
++out_walk:
++	folio_walk_end(&fw, vma_2);
++out_notify:
++	mmu_notifier_invalidate_range_end(&range);
++out_unlock_2:
++	folio_unlock(folio_2);
++out_unlock_1:
++	folio_unlock(folio_1);
++	return replaced;
+ }
+ 
+ /*
+- * Syscall definition for the phase 1 syscall
+-*/
+-SYSCALL_DEFINE4(map_phase, unsigned long, addr1, unsigned long, addr2, unsigned long, size, int, flags)
++ * map_phase - make buffer 2 share the pages that buffer 1 faults in
++ *
++ * Only one pair of buffers is tracked per process; a new call replaces it. The
++ * pair belongs to the mm, so all threads see it, and fork() and exec() reset it.
++ */
++SYSCALL_DEFINE4(map_phase, unsigned long, addr1, unsigned long, addr2,
++		unsigned long, size, int, flags)
+ {
+-
+ 	struct mm_struct *mm = current->mm;
+ 	struct vm_area_struct *vma_1, *vma_2;
++	int ret = -EINVAL;
+ 
+-	/* Finding the vma regions of both the buffers.The assumption is both the buffers only occupy one vma region. If this is violated, the syscall fails. */
+-	mmap_read_lock(mm);
+-
+-	vma_1 = find_vma(mm, addr1);
+-	if (!vma_1 || addr1 < vma_1->vm_start || (addr1 + size) > vma_1->vm_end) {
+-		printk(KERN_ERR "Start address of buffer 1 is invalid\n");
+-		mmap_read_unlock(mm);
++	if (!buffer_args_valid(addr1, addr2, size, flags))
+ 		return -EINVAL;
+-	}
+ 
+-	vma_2 = find_vma(mm, addr2);
+-	if (!vma_2 || addr1 < vma_2->vm_start || (addr2 + size) > vma_2->vm_end) {
+-		printk(KERN_ERR "Start address of buffer 2 is invalid\n");
+-		mmap_read_unlock(mm);
+-		return -EINVAL;
+-	}
++	if (mmap_write_lock_killable(mm))
++		return -EINTR;
+ 
+-	mmap_read_unlock(mm);
++	vma_1 = find_buffer_vma(mm, addr1, size);
++	vma_2 = find_buffer_vma(mm, addr2, size);
++	if (!vma_1 || !vma_2)
++		goto out;
+ 
+-	current->buff1_start = addr1;
+-	current->buff2_start = addr2;
+-	current->buff_size = size;
+-	current->assign_active = 1;
++	/* Pages are shared one by one, so keep huge pages out of the way. */
++	vm_flags_mod(vma_1, VM_NOHUGEPAGE, VM_HUGEPAGE);
++	vm_flags_mod(vma_2, VM_NOHUGEPAGE, VM_HUGEPAGE);
+ 
+-    return 0; 
++	WRITE_ONCE(mm->buff1_start, addr1);
++	WRITE_ONCE(mm->buff2_start, addr2);
++	WRITE_ONCE(mm->buff_size, size);
++	WRITE_ONCE(mm->assign_active, 1);
++	ret = 0;
++out:
++	mmap_write_unlock(mm);
++	return ret;
+ }
++
+ /*
+-	Syscall definition for the phase 2 syscall
+-*/
+-SYSCALL_DEFINE4(dedup_pages, unsigned long, addr1, unsigned long, addr2, unsigned long, size, int, flags)
+-{	
+-	//Taking the mmap lock here
+-	mmap_read_lock(current->mm);
++ * dedup_pages - merge pages with identical content in two buffers
++ *
++ * All pages are write-protected before anything is compared, so no thread can
++ * modify a page between the comparison and the merge. A later write to either
++ * buffer takes a copy-on-write fault as usual.
++ *
++ * Returns the number of page mappings that were redirected to another page.
++ */
++SYSCALL_DEFINE4(dedup_pages, unsigned long, addr1, unsigned long, addr2,
++		unsigned long, size, int, flags)
++{
+ 	struct mm_struct *mm = current->mm;
+-	unsigned long num_pages = size/PAGE_SIZE;
+-	unsigned long pg_addresses_size = 2*num_pages;
++	struct vm_area_struct *vma_1, *vma_2;
++	unsigned long num_pages = size / PAGE_SIZE;
++	unsigned long i, j;
++	long merged = 0;
+ 
+-	// Stores the virtual addresses of all the pages in buff1 followed by those of buff2. 
+-	unsigned long *pg_addresses = kcalloc(2*num_pages, sizeof(unsigned long), GFP_KERNEL);
+-	if (!pg_addresses) {
+-		mmap_read_unlock(mm);
+-		return -ENOMEM;
+-	}
++	if (!buffer_args_valid(addr1, addr2, size, flags))
++		return -EINVAL;
++
++	/* Taken for write: page faults in this process wait until we finish. */
++	if (mmap_write_lock_killable(mm))
++		return -EINTR;
+ 
+-	for (unsigned long i = 0; i < num_pages; i++) {
+-		pg_addresses[i] = addr1 + (i*PAGE_SIZE);
+-		pg_addresses[i+num_pages] = addr2 + (i*PAGE_SIZE);
++	vma_1 = find_buffer_vma(mm, addr1, size);
++	vma_2 = find_buffer_vma(mm, addr2, size);
++	if (!vma_1 || !vma_2) {
++		merged = -EINVAL;
++		goto out;
+ 	}
+ 
+-	// Loop through all pair of base page addresses in buff1 and buff2
+-	for (unsigned long i = 0; i < pg_addresses_size; i++) {
+-		// get_page_from_vaddr increases the reference count of the physcal page frame. 
+-		struct page *page_a = get_page_from_vaddr(mm, pg_addresses[i]);
++	/* Also lock out faults that only take the per-VMA lock. */
++	vma_start_write(vma_1);
++	vma_start_write(vma_2);
++
++	dedup_protect_buffer(vma_1, addr1, size);
++	dedup_protect_buffer(vma_2, addr2, size);
++
++	/* Pages [0, num_pages) are buffer 1, the rest are buffer 2. */
++	for (i = 0; i < 2 * num_pages; i++) {
++		struct vm_area_struct *vma_a = i < num_pages ? vma_1 : vma_2;
++		unsigned long addr_a = i < num_pages ?
++			addr1 + i * PAGE_SIZE :
++			addr2 + (i - num_pages) * PAGE_SIZE;
++		struct page *page_a = dedup_get_page(vma_a, addr_a);
++
+ 		if (!page_a)
+ 			continue;
+-		// If the page is mapped to the global zero page, we cannot deduplicate so we skip. We also drop our reference.
+-		if (is_zero_pfn(page_to_pfn(page_a))) {
+-			put_page(page_a);
+-			continue;
+-		}
+-		for (unsigned long j = i + 1; j < pg_addresses_size; j++) {
+-			struct page *page_b = get_page_from_vaddr(mm, pg_addresses[j]);
+-			if (!page_b)
+-				continue;
+-			if(is_zero_pfn(page_to_pfn(page_b))) {
+-				put_page(page_b);
+-				continue;
+-			}
+-			/*
+-			 * Happens when both the logical pages amp to the same physical page. Note that we cannot simply continue as we have to set up CoW functionality.
+-			 * This is handled by the protect_existing_alias function. We also drop one of the references. 
+-			*/ 
+-			if (page_a == page_b) {
+-				put_page(page_b);
+-				protect_existing_alias(mm, pg_addresses[i], pg_addresses[j], page_a);
+-				continue;
+-			}
+ 
+-			void *addr_a, *addr_b;
+-			int res;
++		for (j = i + 1; j < 2 * num_pages; j++) {
++			struct vm_area_struct *vma_b =
++				j < num_pages ? vma_1 : vma_2;
++			unsigned long addr_b = j < num_pages ?
++				addr1 + j * PAGE_SIZE :
++				addr2 + (j - num_pages) * PAGE_SIZE;
++			struct page *page_b;
+ 
+-			// Gets the virtual addresses of the corresponding pages, to compare the page contents. 
+-			addr_a = kmap_local_page(page_a);
+-			addr_b = kmap_local_page(page_b);
+-			res = memcmp(addr_a, addr_b, PAGE_SIZE);
++			cond_resched();
++			if (fatal_signal_pending(current)) {
++				put_page(page_a);
++				merged = -EINTR;
++				goto out;
++			}
+ 
+-			kunmap_local(addr_b);
+-			kunmap_local(addr_a);
++			page_b = dedup_get_page(vma_b, addr_b);
++			if (!page_b)
++				continue;
+ 
+-			// If contents are same, we have to delete one physical page. This is done by replace_and_cow function. 
+-			if (res == 0) {
+-				printk(KERN_INFO "DEDUP: Match found between vaddr 0x%lx and 0x%lx\n", pg_addresses[i], pg_addresses[j]);
+-				replace_and_cow(mm, pg_addresses[i], pg_addresses[j], page_a, page_b);
++			/* Already shared, and already write-protected above. */
++			if (page_a != page_b &&
++			    dedup_same_content(page_a, page_b) &&
++			    dedup_replace_page(vma_a, addr_a, page_a,
++					       vma_b, addr_b, page_b)) {
++				pr_debug("dedup_pages: 0x%lx now shares the page at 0x%lx\n",
++					 addr_b, addr_a);
++				merged++;
+ 			}
+-
+ 			put_page(page_b);
+ 		}
+ 		put_page(page_a);
+ 	}
+-
+-	kfree(pg_addresses);
+-	mmap_read_unlock(mm);
+-
+-    return 0;
++out:
++	mmap_write_unlock(mm);
++	return merged;
+ }
+ 
+ /*
+diff --git a/mm/memory.c b/mm/memory.c
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -5168,6 +5168,109 @@
+ 	return folio_prealloc(vma->vm_mm, vma, vmf->address, true);
+ }
+ 
++/*
++ * If @addr lies in buffer 1 of an active map_phase() pair, return the matching
++ * address in buffer 2, otherwise 0. The pair is only changed with the mmap_lock
++ * held for write; callers holding just the per-VMA lock may only use the result
++ * as a hint that they have to retry under the mmap_lock.
++ */
++static unsigned long mirror_target(struct mm_struct *mm, unsigned long addr)
++{
++	unsigned long start, size;
++
++	if (!READ_ONCE(mm->assign_active))
++		return 0;
++
++	start = READ_ONCE(mm->buff1_start);
++	size = READ_ONCE(mm->buff_size);
++	addr &= PAGE_MASK;
++	if (addr < start || addr - start >= size)
++		return 0;
++
++	return READ_ONCE(mm->buff2_start) + (addr - start);
++}
++
++/*
++ * A fault in buffer 1 was just resolved: map the same page at @target, the
++ * matching address in buffer 2. @folio is NULL when the zero page was used;
++ * otherwise the caller passes in a reference, which is dropped here.
++ *
++ * This is best effort. If buffer 2 cannot be mapped now it simply takes its
++ * own fault later. Called with the mmap_lock held and no page table locks.
++ */
++static void mirror_anon_fault(struct mm_struct *mm, struct folio *folio,
++			      unsigned long target)
++{
++	struct vm_area_struct *vma = vma_lookup(mm, target);
++	spinlock_t *ptl;
++	pgd_t *pgd;
++	p4d_t *p4d;
++	pud_t *pud;
++	pmd_t *pmd;
++	pte_t *ptep;
++	pte_t entry;
++
++	if (!vma || !vma_is_anonymous(vma) || (vma->vm_flags & VM_SHARED) ||
++	    userfaultfd_armed(vma))
++		goto out_put;
++
++	/* Without an anon_vma, fork() would not copy these page tables. */
++	if (folio && anon_vma_prepare(vma))
++		goto out_put;
++
++	pgd = pgd_offset(mm, target);
++	p4d = p4d_alloc(mm, pgd, target);
++	if (!p4d)
++		goto out_put;
++	pud = pud_alloc(mm, p4d, target);
++	if (!pud)
++		goto out_put;
++	pmd = pmd_alloc(mm, pud, target);
++	if (!pmd || pte_alloc(mm, pmd))
++		goto out_put;
++
++	if (folio) {
++		folio_lock(folio);
++		/* Reclaim got to the page first: leave it alone. */
++		if (!folio_mapped(folio) || folio_test_swapcache(folio))
++			goto out_unlock;
++	}
++
++	ptep = pte_offset_map_lock(mm, pmd, target, &ptl);
++	if (!ptep)
++		goto out_unlock;
++	if (!pte_none(ptep_get(ptep))) {
++		pr_debug("map_phase: 0x%lx is already mapped\n", target);
++		goto out_unmap;
++	}
++
++	if (folio) {
++		entry = folio_mk_pte(folio, vma->vm_page_prot);
++		entry = pte_sw_mkyoung(entry);
++		if (vma->vm_flags & VM_WRITE)
++			entry = pte_mkwrite(pte_mkdirty(entry), vma);
++		folio_get(folio);
++		inc_mm_counter(mm, MM_ANONPAGES);
++		folio_add_anon_rmap_pte(folio, &folio->page, vma, target,
++					RMAP_NONE);
++	} else {
++		entry = pte_mkspecial(pfn_pte(my_zero_pfn(target),
++					      vma->vm_page_prot));
++	}
++	set_pte_at(mm, target, ptep, entry);
++	pr_debug("map_phase: mirrored %s page at 0x%lx\n",
++		 folio ? "anonymous" : "zero", target);
++
++out_unmap:
++	pte_unmap_unlock(ptep, ptl);
++out_unlock:
++	if (folio)
++		folio_unlock(folio);
++out_put:
++	if (folio)
++		folio_put(folio);
++}
++
+ /*
+  * We enter with non-exclusive mmap_lock (to exclude vma changes,
+  * but allow concurrent faults), and pte mapped but not yet locked.
+@@ -5177,7 +5280,10 @@ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
+ {
+ 	struct vm_area_struct *vma = vmf->vma;
+ 	unsigned long addr = vmf->address;
++	struct folio *mirror_folio = NULL;
+ 	struct folio *folio;
++	unsigned long mirror;
++	bool installed = false;
+ 	vm_fault_t ret = 0;
+ 	int nr_pages = 1;
+ 	pte_t entry;
+@@ -5186,6 +5292,13 @@ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
+ 	if (vma->vm_flags & VM_SHARED)
+ 		return VM_FAULT_SIGBUS;
+ 
++	/* Mirroring looks up a second VMA, which needs the mmap_lock. */
++	mirror = mirror_target(vma->vm_mm, vmf->address);
++	if (mirror && (vmf->flags & FAULT_FLAG_VMA_LOCK)) {
++		vma_end_read(vma);
++		return VM_FAULT_RETRY;
++	}
++
+ 	/*
+ 	 * Use pte_alloc() instead of pte_alloc_map(), so that OOM can
+ 	 * be distinguished from a transient failure of pte_offset_map().
+@@ -5270,6 +5383,15 @@ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
+ 	count_mthp_stat(folio_order(folio), MTHP_STAT_ANON_FAULT_ALLOC);
+ 	folio_add_new_anon_rmap(folio, vma, addr, RMAP_EXCLUSIVE);
+ 	folio_add_lru_vma(folio, vma);
++	if (mirror && nr_pages == 1) {
++		/*
++		 * The page is about to be mapped twice. It is not visible to
++		 * anyone else yet, so it cannot be pinned at this point.
++		 */
++		ClearPageAnonExclusive(&folio->page);
++		folio_get(folio);
++		mirror_folio = folio;
++	}
+ setpte:
+ 	if (vmf_orig_pte_uffd_wp(vmf))
+ 		entry = pte_mkuffd_wp(entry);
+@@ -5277,75 +5399,16 @@ setpte:
+ 
+ 	/* No need to invalidate - it was non-present before */
+ 	update_mmu_cache_range(vmf, vma, addr, vmf->pte, nr_pages);
++	/* A multi-page folio is not mirrored. */
++	installed = nr_pages == 1;
+ unlock:
+ 	if (vmf->pte)
+ 		pte_unmap_unlock(vmf->pte, vmf->ptl);
+ 
+-	if (current->assign_active == 1 && ret == 0) {
+-
+-        unsigned long addr1 = current->buff1_start; 
+-        unsigned long size = current->buff_size;
+-
+-        if (vmf->address >= addr1 && vmf->address < (addr1 + size)) {
+-            
+-            unsigned long fault_page = vmf->address & PAGE_MASK;
+-            unsigned long offset = fault_page - addr1;
+-            unsigned long buff2_addr = current->buff2_start + offset;
+-
+-            printk(KERN_INFO "Intercepted fault at 0x%lx. Target buff2 = 0x%lx\n", vmf->address, buff2_addr);
+-
+-            struct vm_area_struct *vma_2;
+-            pgd_t *pgd; p4d_t *p4d; pud_t *pud; pmd_t *pmd; pte_t *ptep;
+-            spinlock_t *ptl_lock;
+-            pte_t buff2_entry;
+-
+-            vma_2 = find_vma(vma->vm_mm, buff2_addr);
+-
+-            if (vma_2 && buff2_addr >= vma_2->vm_start) {
+-                pgd = pgd_offset(vma->vm_mm, buff2_addr);
+-                p4d = p4d_alloc(vma->vm_mm, pgd, buff2_addr);
+-                if (p4d) {
+-                    pud = pud_alloc(vma->vm_mm, p4d, buff2_addr);
+-                    if (pud) {
+-                        pmd = pmd_alloc(vma->vm_mm, pud, buff2_addr);
+-                        if (pmd) {
+-                            ptep = pte_alloc_map_lock(vma->vm_mm, pmd, buff2_addr, &ptl_lock);
+-                            if (ptep) {
+-                                if (pte_none(*ptep)) {
+-                                    if (vmf->flags & FAULT_FLAG_WRITE) {
+-                                        buff2_entry = folio_mk_pte(folio, vma_2->vm_page_prot);
+-                                        buff2_entry = pte_sw_mkyoung(buff2_entry);
+-                                        if (vma_2->vm_flags & VM_WRITE)
+-                                            buff2_entry = pte_mkwrite(pte_mkdirty(buff2_entry), vma_2);
+-                                        
+-                                        folio_get(folio);
+-										folio_add_anon_rmap_ptes(folio, folio_page(folio, 0), folio_nr_pages(folio), vma_2, buff2_addr, RMAP_NONE);
+-										add_mm_counter(vma_2->vm_mm, MM_ANONPAGES, folio_nr_pages(folio));
+-										if (PageAnonExclusive(folio_page(folio, 0))) {
+-                                            ClearPageAnonExclusive(folio_page(folio, 0));
+-                                        }
+-                                        printk(KERN_INFO "SUCCESS - Stitched physical WRITE page!\n");
+-                                    } else {
+-                                        buff2_entry = pte_mkspecial(pfn_pte(my_zero_pfn(buff2_addr), vma_2->vm_page_prot));
+-                                        printk(KERN_INFO "SUCCESS - Stitched ZERO page!\n");
+-                                    }
+-                                    
+-                                    set_pte_at(vma->vm_mm, buff2_addr, ptep, buff2_entry);
+-                                } else {
+-                                    printk(KERN_ERR "FAILED - buff2 page was already mapped!\n");
+-                                }
+-                                pte_unmap_unlock(ptep, ptl_lock);
+-                            }
+-                        }
+-                    }
+-                }
+-            } else {
+-                printk(KERN_ERR "FAILED - find_vma could not locate buff2!\n");
+-            }
+-        }
+-    }
++	if (mirror && installed)
++		mirror_anon_fault(vma->vm_mm, mirror_folio, mirror);
+ 
+-    return ret;
++	return ret;
+ release:
+ 	folio_put(folio);
+ 	goto unlock;
+-- 
+2.47.3
+
